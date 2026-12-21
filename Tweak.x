@@ -78,7 +78,7 @@ static UIWindow *BRTActiveWindow(void) {
         for (UIWindow *window in windowScene.windows) {
             if (window.hidden || window.alpha <= 0.01) continue;
             if (window.isKeyWindow) return window;
-            if (!fallback && window.level == UIWindowLevelNormal) fallback = window;
+            if (!fallback && window.windowLevel == UIWindowLevelNormal) fallback = window;
         }
         if (fallback) return fallback;
     }
