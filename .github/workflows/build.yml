@@ -10,66 +10,51 @@ on:
 
 jobs:
   build:
-    name: Build dylib (macOS runner)
-    runs-on: macos-14
+    name: Build dylib (latest macOS runner)
+    runs-on: macos-latest
     timeout-minutes: 30
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Select Xcode
+      - name: Install Theos dependencies
         run: |
-          sudo xcode-select -s /Applications/Xcode_15.4.app/Contents/Developer
-          xcodebuild -version
-
-      - name: Install dependencies
-        run: |
-          brew install ldid make
+          brew install ldid xz
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
 
-      - name: Checkout Theos
-        uses: actions/checkout@v4
+      - name: Checkout Theos (latest master)
+        uses: actions/checkout@v7
         with:
           repository: theos/theos
           path: theos
           submodules: recursive
 
-      - name: Checkout Theos SDKs
-        uses: actions/checkout@v4
-        with:
-          repository: theos/sdks
-          path: theos/sdks
-          sparse-checkout: |
-            iPhoneOS16.5.sdk
-            iPhoneOS17.5.sdk
-
       - name: Export Theos environment
         run: |
           echo "THEOS=$GITHUB_WORKSPACE/theos" >> "$GITHUB_ENV"
           echo "THEOS_MAKE_PATH=$GITHUB_WORKSPACE/theos/makefiles" >> "$GITHUB_ENV"
-          echo "TARGET=iphone:clang:latest:15.0" >> "$GITHUB_ENV"
 
-      - name: Build package
+      - name: Show toolchain
         run: |
-          make clean package FINALPACKAGE=1 DEBUG=0
+          xcodebuild -version
+          echo "iOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+
+      - name: Build dylib
+        run: |
+          make clean FINALPACKAGE=1 DEBUG=0
+          make FINALPACKAGE=1 DEBUG=0 stage
 
       - name: Collect dylib
         run: |
           mkdir -p artifacts
-          find .theos -name 'BeRealGU.dylib' -exec cp {} artifacts/ \;
+          cp ".theos/_/Library/MobileSubstrate/DynamicLibraries/BeRealGU.dylib" artifacts/BeRealGU.dylib
+          lipo -info artifacts/BeRealGU.dylib
           ls -la artifacts/
 
       - name: Upload dylib
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: BeRealGU-dylib
           path: artifacts/BeRealGU.dylib
           if-no-files-found: error
-
-      - name: Upload .deb package
-        uses: actions/upload-artifact@v4
-        with:
-          name: BeRealGU-deb
-          path: packages/*.deb
-          if-no-files-found: ignore
