@@ -1,0 +1,75 @@
+name: Build BeRealGU dylib
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build dylib (macOS runner)
+    runs-on: macos-14
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode_15.4.app/Contents/Developer
+          xcodebuild -version
+
+      - name: Install dependencies
+        run: |
+          brew install ldid make
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+
+      - name: Checkout Theos
+        uses: actions/checkout@v4
+        with:
+          repository: theos/theos
+          path: theos
+          submodules: recursive
+
+      - name: Checkout Theos SDKs
+        uses: actions/checkout@v4
+        with:
+          repository: theos/sdks
+          path: theos/sdks
+          sparse-checkout: |
+            iPhoneOS16.5.sdk
+            iPhoneOS17.5.sdk
+
+      - name: Export Theos environment
+        run: |
+          echo "THEOS=$GITHUB_WORKSPACE/theos" >> "$GITHUB_ENV"
+          echo "THEOS_MAKE_PATH=$GITHUB_WORKSPACE/theos/makefiles" >> "$GITHUB_ENV"
+          echo "TARGET=iphone:clang:latest:15.0" >> "$GITHUB_ENV"
+
+      - name: Build package
+        run: |
+          make clean package FINALPACKAGE=1 DEBUG=0
+
+      - name: Collect dylib
+        run: |
+          mkdir -p artifacts
+          find .theos -name 'BeRealGU.dylib' -exec cp {} artifacts/ \;
+          ls -la artifacts/
+
+      - name: Upload dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: BeRealGU-dylib
+          path: artifacts/BeRealGU.dylib
+          if-no-files-found: error
+
+      - name: Upload .deb package
+        uses: actions/upload-artifact@v4
+        with:
+          name: BeRealGU-deb
+          path: packages/*.deb
+          if-no-files-found: ignore
