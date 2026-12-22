@@ -848,9 +848,12 @@ static CMSampleBufferRef BRTCreateReplacementVideoSampleBuffer(CMSampleBufferRef
     CGFloat preRotation = 0;
     if (width > height) {
         CGFloat displayCW = 90.0;
-        if (@available(iOS 17.0, *)) {
-            CGFloat angle = connection.videoRotationAngle;
-            if (angle == 90.0 || angle == 180.0 || angle == 270.0) displayCW = angle;
+        if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 17) {
+            SEL angleSelector = NSSelectorFromString(@"videoRotationAngle");
+            if ([connection respondsToSelector:angleSelector]) {
+                CGFloat angle = [[connection valueForKey:@"videoRotationAngle"] doubleValue];
+                if (angle == 90.0 || angle == 180.0 || angle == 270.0) displayCW = angle;
+            }
         } else {
             AVCaptureVideoOrientation orientation = connection.videoOrientation;
             if (orientation == AVCaptureVideoOrientationPortraitUpsideDown) displayCW = 270.0;
@@ -1542,7 +1545,7 @@ static NSArray<AVCaptureVideoPreviewLayer *> *BRTVisiblePreviewLayers(void) {
     PHPickerConfiguration *configuration = [[PHPickerConfiguration alloc] initWithPhotoLibrary:[PHPhotoLibrary sharedPhotoLibrary]];
     configuration.filter = [PHPickerFilter anyFilterMatchingSubfilters:@[[PHPickerFilter imagesFilter], [PHPickerFilter videosFilter]]];
     configuration.selectionLimit = 1;
-    if (@available(iOS 15.0, *)) {
+    if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 15) {
         configuration.preferredAssetRepresentationMode = PHPickerConfigurationAssetRepresentationModeCurrent;
     }
     PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:configuration];
