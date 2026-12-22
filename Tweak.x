@@ -18,6 +18,7 @@
 // BeRealGU
 //   1) 写真アプリの画像/動画をカメラ画面に重ね、BeReal 自身のカメラパイプライン
 //      とエンコーダへフレームを流し込む（AVFoundation のシステムクラスのみフック）
+//      - アウトカメラ（背面）用とインカメラ（前面）用の 2 スロットを個別に設定可能
 //   2) 未投稿でも友だちの投稿を見られる（Post to view バイパス / ブラー解除）
 // ===========================================================================
 
@@ -47,6 +48,12 @@ static void BRTSetBoolSetting(NSString *key, BOOL value) {
 
 static BOOL BRTUnblurEnabled = YES;
 static BOOL BRTGalleryEnabled = YES;
+
+static NSString *BRTPositionName(AVCaptureDevicePosition position) {
+    if (position == AVCaptureDevicePositionFront) return @"front";
+    if (position == AVCaptureDevicePositionBack) return @"back";
+    return @"unknown";
+}
 
 // ===========================================================================
 // 共通ヘルパー
@@ -78,7 +85,7 @@ static UIWindow *BRTActiveWindow(void) {
         for (UIWindow *window in windowScene.windows) {
             if (window.hidden || window.alpha <= 0.01) continue;
             if (window.isKeyWindow) return window;
-            if (!fallback && window.windowLevel == UIWindowLevelNormal) fallback = window;
+            if (!fallback && window.level == UIWindowLevelNormal) fallback = window;
         }
         if (fallback) return fallback;
     }
@@ -413,6 +420,7 @@ static BOOL BRTInsideLayoutScan = NO;
 
 // ===========================================================================
 // 2. 写真アプリの素材をカメラ画面・エンコーダへ流し込む
+//    - アウトカメラ（背面）用とインカメラ（前面）用の 2 スロット
 // ===========================================================================
 
 typedef NS_ENUM(NSInteger, BRTMaterialKind) {
@@ -480,10 +488,13 @@ static CIImage *BRTAspectFilledImage(CIImage *image, CGFloat dstW, CGFloat dstH,
 }
 
 @interface BRTMediaOverride : NSObject
+@property (nonatomic, assign, readonly) AVCaptureDevicePosition cameraPosition; // Back = アウトカメラ / Front = インカメラ
 @property (nonatomic, strong) UIImage *stillImage;      // 画像、または動画のポスター
 @property (nonatomic, strong) NSData *stillImageJPEG;
 @property (nonatomic, copy) NSURL *videoFileURL;
-+ (instancetype)shared;
++ (instancetype)overrideForPosition:(AVCaptureDevicePosition)position;
++ (instancetype)backOverride;
++ (instancetype)frontOverride;
 - (BOOL)isActive;
 - (BOOL)isVideo;
 - (void)activateWithImage:(UIImage *)image;
@@ -494,6 +505,7 @@ static CIImage *BRTAspectFilledImage(CIImage *image, CGFloat dstW, CGFloat dstH,
 @end
 
 @interface BRTMediaOverride ()
+@property (nonatomic, assign, readwrite) AVCaptureDevicePosition cameraPosition;
 - (void)resetInternal;
 - (BOOL)startVideoReader;
 - (BOOL)readNextVideoFrameIntoCache;
@@ -520,13 +532,28 @@ static CIImage *BRTAspectFilledImage(CIImage *image, CGFloat dstW, CGFloat dstH,
     NSURL *_ownedVideoFileURL;
 }
 
-+ (instancetype)shared {
-    static BRTMediaOverride *shared;
++ (instancetype)overrideForPosition:(AVCaptureDevicePosition)position {
+    return (position == AVCaptureDevicePositionFront) ? [self frontOverride] : [self backOverride];
+}
+
++ (instancetype)backOverride {
+    static BRTMediaOverride *instance;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        shared = [[BRTMediaOverride alloc] init];
+        instance = [[BRTMediaOverride alloc] init];
+        instance.cameraPosition = AVCaptureDevicePositionBack;
     });
-    return shared;
+    return instance;
+}
+
++ (instancetype)frontOverride {
+    static BRTMediaOverride *instance;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[BRTMediaOverride alloc] init];
+        instance.cameraPosition = AVCaptureDevicePositionFront;
+    });
+    return instance;
 }
 
 - (BOOL)isActive { return _kind != BRTMaterialKindNone; }
@@ -563,7 +590,7 @@ static CIImage *BRTAspectFilledImage(CIImage *image, CGFloat dstW, CGFloat dstH,
         self.stillImageJPEG = UIImageJPEGRepresentation(image, 0.92);
         _stillCIImage = BRTUprightCIImageFromUIImage(image);
         _hasVideoAnchor = NO;
-        BRTLog("material: image %.0fx%.0f pt", image.size.width, image.size.height);
+        BRTLog("material[%{public}@]: image %.0fx%.0f pt", BRTPositionName(self.cameraPosition), image.size.width, image.size.height);
     }
 }
 
@@ -591,7 +618,7 @@ static CIImage *BRTAspectFilledImage(CIImage *image, CGFloat dstW, CGFloat dstH,
         self.stillImageJPEG = poster ? UIImageJPEGRepresentation(poster, 0.92) : nil;
         _stillCIImage = poster ? BRTUprightCIImageFromUIImage(poster) : nil;
         _hasVideoAnchor = NO;
-        BRTLog("material: video %.2fs %.0fx%.0f", duration, track.naturalSize.width, track.naturalSize.height);
+        BRTLog("material[%{public}@]: video %.2fs %.0fx%.0f", BRTPositionName(self.cameraPosition), duration, track.naturalSize.width, track.naturalSize.height);
     }
 }
 
@@ -599,7 +626,7 @@ static CIImage *BRTAspectFilledImage(CIImage *image, CGFloat dstW, CGFloat dstH,
     @synchronized(self) {
         if (_kind == BRTMaterialKindNone) return;
         [self resetInternal];
-        BRTLog("material: cleared");
+        BRTLog("material[%{public}@]: cleared", BRTPositionName(self.cameraPosition));
     }
 }
 
@@ -740,6 +767,8 @@ static CIImage *BRTAspectFilledImage(CIImage *image, CGFloat dstW, CGFloat dstH,
 // ---- カメラ活動の記録 ------------------------------------------------------
 static _Atomic(CFTimeInterval) gBRTLastCameraActivity = 0;
 static _Atomic(int) gBRTCaptureSessionCount = 0;
+static _Atomic(CFTimeInterval) gBRTLastProxyReplacement = 0;
+static _Atomic(int) gBRTMainPreviewPosition = AVCaptureDevicePositionBack;
 static const void *BRTSessionRunningKey = &BRTSessionRunningKey;
 
 static inline void BRTNoteCameraActivity(void) {
@@ -752,28 +781,48 @@ static inline BOOL BRTCaptureSessionRunning(void) {
     return atomic_load_explicit(&gBRTCaptureSessionCount, memory_order_relaxed) > 0;
 }
 
-%hook AVCaptureSession
-- (void)startRunning {
-    %orig;
-    BOOL wasRunning = [objc_getAssociatedObject(self, BRTSessionRunningKey) boolValue];
+static void BRTNoteSessionDidStart(AVCaptureSession *session) {
+    BOOL wasRunning = [objc_getAssociatedObject(session, BRTSessionRunningKey) boolValue];
     if (!wasRunning) {
-        objc_setAssociatedObject(self, BRTSessionRunningKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(session, BRTSessionRunningKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         atomic_fetch_add_explicit(&gBRTCaptureSessionCount, 1, memory_order_relaxed);
     }
     BRTNoteCameraActivity();
 }
-- (void)stopRunning {
-    %orig;
-    BOOL wasRunning = [objc_getAssociatedObject(self, BRTSessionRunningKey) boolValue];
+
+static void BRTNoteSessionDidStop(AVCaptureSession *session) {
+    BOOL wasRunning = [objc_getAssociatedObject(session, BRTSessionRunningKey) boolValue];
     if (wasRunning) {
-        objc_setAssociatedObject(self, BRTSessionRunningKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(session, BRTSessionRunningKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         int previous = atomic_fetch_sub_explicit(&gBRTCaptureSessionCount, 1, memory_order_relaxed);
         if (previous <= 0) atomic_store_explicit(&gBRTCaptureSessionCount, 0, memory_order_relaxed);
     }
 }
+
+%hook AVCaptureSession
+- (void)startRunning {
+    %orig;
+    BRTNoteSessionDidStart(self);
+}
+- (void)stopRunning {
+    %orig;
+    BRTNoteSessionDidStop(self);
+}
 %end
 
-// ---- カメラの背面フレームを差し替える（AVCaptureVideoDataOutput 委譲プロキシ） ----
+// BeReal の同時撮影（フロント + 背面）は AVCaptureMultiCamSession の場合があるため
+%hook AVCaptureMultiCamSession
+- (void)startRunning {
+    %orig;
+    BRTNoteSessionDidStart(self);
+}
+- (void)stopRunning {
+    %orig;
+    BRTNoteSessionDidStop(self);
+}
+%end
+
+// ---- カメラのフレームを差し替える（AVCaptureVideoDataOutput 委譲プロキシ） ----
 
 static AVCaptureDevicePosition BRTDevicePositionForConnection(AVCaptureConnection *connection) {
     for (AVCaptureInputPort *port in connection.inputPorts) {
@@ -785,7 +834,9 @@ static AVCaptureDevicePosition BRTDevicePositionForConnection(AVCaptureConnectio
     return AVCaptureDevicePositionUnspecified;
 }
 
-static CMSampleBufferRef BRTCreateReplacementVideoSampleBuffer(CMSampleBufferRef original, AVCaptureConnection *connection) {
+static CMSampleBufferRef BRTCreateReplacementVideoSampleBuffer(CMSampleBufferRef original,
+                                                                AVCaptureConnection *connection,
+                                                                BRTMediaOverride *material) {
     CVImageBufferRef source = CMSampleBufferGetImageBuffer(original);
     if (!source) return NULL;
     size_t width = CVPixelBufferGetWidth(source);
@@ -809,7 +860,6 @@ static CMSampleBufferRef BRTCreateReplacementVideoSampleBuffer(CMSampleBufferRef
         preRotation = displayCW;
     }
 
-    BRTMediaOverride *material = [BRTMediaOverride shared];
     CMTime pts = CMSampleBufferGetOutputPresentationTimeStamp(original);
     if (!CMTIME_IS_VALID(pts)) pts = CMSampleBufferGetPresentationTimeStamp(original);
 
@@ -856,10 +906,12 @@ static CMSampleBufferRef BRTCreateReplacementVideoSampleBuffer(CMSampleBufferRef
     id<AVCaptureVideoDataOutputSampleBufferDelegate> original = self.originalDelegate;
     if (!original) return;
 
-    BRTMediaOverride *material = [BRTMediaOverride shared];
-    if ([material isActive] && BRTDevicePositionForConnection(connection) != AVCaptureDevicePositionFront) {
-        CMSampleBufferRef replacement = BRTCreateReplacementVideoSampleBuffer(sampleBuffer, connection);
+    AVCaptureDevicePosition position = BRTDevicePositionForConnection(connection);
+    BRTMediaOverride *material = [BRTMediaOverride overrideForPosition:position];
+    if ([material isActive]) {
+        CMSampleBufferRef replacement = BRTCreateReplacementVideoSampleBuffer(sampleBuffer, connection, material);
         if (replacement) {
+            atomic_store_explicit(&gBRTLastProxyReplacement, CACurrentMediaTime(), memory_order_relaxed);
             [original captureOutput:output didOutputSampleBuffer:replacement fromConnection:connection];
             CFRelease(replacement);
             return;
@@ -901,10 +953,13 @@ static const void *BRTFrameProxyKey = &BRTFrameProxyKey;
 %end
 
 // ---- BeReal 自身のエンコーダ（AVAssetWriterInput / PixelBufferAdaptor）へ流す ----
+// フレーム差し替えプロキシが動いている間は、その差し替え済みフレームが
+// エンコーダへ渡っている可能性が高いので二重に上書きしない。
+// プロキシが動いていない場合のみ、メインプレビューのカメラ位置の素材で補う。
 
 static __thread BOOL tBRTInsideAdaptorAppend = NO;
 
-static CMSampleBufferRef BRTCreateReplacementEncoderSampleBuffer(CMSampleBufferRef original) {
+static CMSampleBufferRef BRTCreateReplacementEncoderSampleBuffer(CMSampleBufferRef original, BRTMediaOverride *material) {
     CVImageBufferRef source = CMSampleBufferGetImageBuffer(original);
     if (!source) return NULL;
     size_t width = CVPixelBufferGetWidth(source);
@@ -913,7 +968,6 @@ static CMSampleBufferRef BRTCreateReplacementEncoderSampleBuffer(CMSampleBufferR
     CMTime pts = CMSampleBufferGetOutputPresentationTimeStamp(original);
     if (!CMTIME_IS_VALID(pts)) pts = CMSampleBufferGetPresentationTimeStamp(original);
 
-    BRTMediaOverride *material = [BRTMediaOverride shared];
     CVPixelBufferRef destination = BRTCreatePixelBuffer(width, height, format);
     BOOL rendered = (destination != NULL) && [material renderIntoPixelBuffer:destination presentationTime:pts preRotation:0];
     if (!rendered) {
@@ -942,16 +996,30 @@ static CMSampleBufferRef BRTCreateReplacementEncoderSampleBuffer(CMSampleBufferR
     return (status == noErr) ? output : NULL;
 }
 
+static BRTMediaOverride *BRTEncoderFallbackMaterial(void) {
+    CFTimeInterval lastReplacement = atomic_load_explicit(&gBRTLastProxyReplacement, memory_order_relaxed);
+    if (lastReplacement > 0 && (CACurrentMediaTime() - lastReplacement) < 1.0) return nil;
+    AVCaptureDevicePosition mainPosition = (AVCaptureDevicePosition)atomic_load_explicit(&gBRTMainPreviewPosition, memory_order_relaxed);
+    BRTMediaOverride *mainMaterial = [BRTMediaOverride overrideForPosition:mainPosition];
+    if ([mainMaterial isActive]) return mainMaterial;
+    AVCaptureDevicePosition otherPosition = (mainPosition == AVCaptureDevicePositionFront) ? AVCaptureDevicePositionBack : AVCaptureDevicePositionFront;
+    BRTMediaOverride *otherMaterial = [BRTMediaOverride overrideForPosition:otherPosition];
+    return [otherMaterial isActive] ? otherMaterial : nil;
+}
+
 %hook AVAssetWriterInput
 - (BOOL)appendSampleBuffer:(CMSampleBufferRef)sampleBuffer {
     if (!tBRTInsideAdaptorAppend && sampleBuffer && [self.mediaType isEqualToString:AVMediaTypeVideo] &&
-        CMSampleBufferGetImageBuffer(sampleBuffer) != NULL && [[BRTMediaOverride shared] isActive]) {
-        CMSampleBufferRef replacement = BRTCreateReplacementEncoderSampleBuffer(sampleBuffer);
-        if (replacement) {
-            BRTLog("encoder frame replaced (appendSampleBuffer:)");
-            BOOL ok = %orig(replacement);
-            CFRelease(replacement);
-            return ok;
+        CMSampleBufferGetImageBuffer(sampleBuffer) != NULL) {
+        BRTMediaOverride *material = BRTEncoderFallbackMaterial();
+        if (material) {
+            CMSampleBufferRef replacement = BRTCreateReplacementEncoderSampleBuffer(sampleBuffer, material);
+            if (replacement) {
+                BRTLog("encoder frame replaced (appendSampleBuffer:) [%{public}@]", BRTPositionName(material.cameraPosition));
+                BOOL ok = %orig(replacement);
+                CFRelease(replacement);
+                return ok;
+            }
         }
     }
     return %orig(sampleBuffer);
@@ -961,8 +1029,8 @@ static CMSampleBufferRef BRTCreateReplacementEncoderSampleBuffer(CMSampleBufferR
 %hook AVAssetWriterInputPixelBufferAdaptor
 - (BOOL)appendPixelBuffer:(CVPixelBufferRef)pixelBuffer withPresentationTime:(CMTime)presentationTime {
     AVAssetWriterInput *input = self.assetWriterInput;
-    BRTMediaOverride *material = [BRTMediaOverride shared];
-    if (input && [input.mediaType isEqualToString:AVMediaTypeVideo] && [material isActive]) {
+    BRTMediaOverride *material = BRTEncoderFallbackMaterial();
+    if (input && [input.mediaType isEqualToString:AVMediaTypeVideo] && material) {
         CVPixelBufferPoolRef pool = self.pixelBufferPool;
         CVPixelBufferRef destination = NULL;
         if (pool && CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &destination) == kCVReturnSuccess && destination) {
@@ -997,19 +1065,19 @@ static void BRTRecordPhotoPosition(int64_t uniqueID, AVCaptureDevicePosition pos
     }
 }
 
-static BOOL BRTPhotoShouldOverride(AVCapturePhoto *photo) {
-    BRTMediaOverride *material = [BRTMediaOverride shared];
-    if (!material || ![material isActive]) return NO;
+static BRTMediaOverride *BRTActiveMaterialForPhoto(AVCapturePhoto *photo) {
+    AVCaptureDevicePosition position = AVCaptureDevicePositionBack; // 位置不明時は従来どおりアウトカメラ扱い
     if ([photo respondsToSelector:@selector(resolvedSettings)]) {
         AVCaptureResolvedPhotoSettings *settings = photo.resolvedSettings;
         if (settings) {
-            NSNumber *position = nil;
+            NSNumber *recorded = nil;
             NSMutableDictionary *dictionary = BRTPhotoPositions();
-            @synchronized(dictionary) { position = dictionary[@(settings.uniqueID)]; }
-            if (position && position.integerValue == AVCaptureDevicePositionFront) return NO;
+            @synchronized(dictionary) { recorded = dictionary[@(settings.uniqueID)]; }
+            if (recorded) position = (AVCaptureDevicePosition)recorded.integerValue;
         }
     }
-    return YES;
+    BRTMediaOverride *material = [BRTMediaOverride overrideForPosition:position];
+    return [material isActive] ? material : nil;
 }
 
 %hook AVCapturePhotoOutput
@@ -1028,22 +1096,25 @@ static BOOL BRTPhotoShouldOverride(AVCapturePhoto *photo) {
 
 %hook AVCapturePhoto
 - (NSData *)fileDataRepresentation {
-    if (BRTPhotoShouldOverride(self)) {
-        NSData *jpeg = [BRTMediaOverride shared].stillImageJPEG;
+    BRTMediaOverride *material = BRTActiveMaterialForPhoto(self);
+    if (material) {
+        NSData *jpeg = material.stillImageJPEG;
         if (jpeg.length > 0) return jpeg;
     }
     return %orig;
 }
 - (CGImageRef)cgImageRepresentation {
-    if (BRTPhotoShouldOverride(self)) {
-        CGImageRef image = [BRTMediaOverride shared].stillImage.CGImage;
+    BRTMediaOverride *material = BRTActiveMaterialForPhoto(self);
+    if (material) {
+        CGImageRef image = material.stillImage.CGImage;
         if (image) return (CGImageRef)CFRetain(image);
     }
     return %orig;
 }
 - (CVPixelBufferRef)pixelBuffer {
-    if (BRTPhotoShouldOverride(self)) {
-        CVPixelBufferRef buffer = [[BRTMediaOverride shared] newStillPixelBuffer];
+    BRTMediaOverride *material = BRTActiveMaterialForPhoto(self);
+    if (material) {
+        CVPixelBufferRef buffer = [material newStillPixelBuffer];
         if (buffer) return buffer;
     }
     return %orig;
@@ -1051,7 +1122,7 @@ static BOOL BRTPhotoShouldOverride(AVCapturePhoto *photo) {
 %end
 
 // ===========================================================================
-// 3. カメラ画面の UI（素材選択ボタン・プレビュー重ね表示・PHPicker）
+// 3. カメラ画面の UI（2 スロットの素材選択ボタン・プレビュー重ね表示・PHPicker）
 // ===========================================================================
 
 static UIImage *BRTPosterImageForVideoURL(NSURL *url) {
@@ -1078,41 +1149,96 @@ static void BRTCollectPreviewLayers(CALayer *layer, NSMutableArray<AVCaptureVide
     for (CALayer *sublayer in layer.sublayers) BRTCollectPreviewLayers(sublayer, result);
 }
 
-static AVCaptureVideoPreviewLayer *BRTFindLargestPreviewLayer(UIWindow *window) {
-    if (!window.layer) return nil;
-    NSMutableArray<AVCaptureVideoPreviewLayer *> *layers = [NSMutableArray array];
-    BRTCollectPreviewLayers(window.layer, layers);
-    AVCaptureVideoPreviewLayer *best = nil;
-    CGFloat bestArea = 1.0;
-    for (AVCaptureVideoPreviewLayer *layer in layers) {
-        if (layer.hidden || layer.opacity <= 0.01) continue;
-        if (!layer.superlayer) continue;
-        CGRect frame = [layer convertRect:layer.bounds toLayer:window.layer];
-        CGFloat area = frame.size.width * frame.size.height;
-        if (area > bestArea) { bestArea = area; best = layer; }
+static BOOL BRTLayerIsEffectivelyHidden(CALayer *layer) {
+    for (CALayer *walk = layer; walk; walk = walk.superlayer) {
+        if (walk.hidden || walk.opacity <= 0.01) return YES;
     }
-    return best;
+    return NO;
 }
+
+static BOOL BRTLayerBelongsToLayer(CALayer *layer, CALayer *root) {
+    for (CALayer *walk = layer; walk; walk = walk.superlayer) {
+        if (walk == root) return YES;
+    }
+    return NO;
+}
+
+static AVCaptureDevicePosition BRTPositionForPreviewLayer(AVCaptureVideoPreviewLayer *layer) {
+    if (!layer) return AVCaptureDevicePositionUnspecified;
+    AVCaptureDevicePosition position = BRTDevicePositionForConnection(layer.connection);
+    if (position != AVCaptureDevicePositionUnspecified) return position;
+    NSMutableSet<NSNumber *> *positions = [NSMutableSet set];
+    for (AVCaptureInput *input in layer.session.inputs) {
+        if (![input isKindOfClass:[AVCaptureDeviceInput class]]) continue;
+        AVCaptureDevice *device = ((AVCaptureDeviceInput *)input).device;
+        if (device) [positions addObject:@(device.position)];
+    }
+    if (positions.count == 1) return (AVCaptureDevicePosition)positions.anyObject.integerValue;
+    return AVCaptureDevicePositionUnspecified;
+}
+
+// フォアグラウンドの全ウィンドウから、表示中の AVCaptureVideoPreviewLayer を面積の大きい順に返す
+static NSArray<AVCaptureVideoPreviewLayer *> *BRTVisiblePreviewLayers(void) {
+    NSMutableArray<AVCaptureVideoPreviewLayer *> *all = [NSMutableArray array];
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *windowScene = (UIWindowScene *)scene;
+        if (windowScene.activationState != UISceneActivationStateForegroundActive) continue;
+        for (UIWindow *window in windowScene.windows) {
+            if (window.hidden || window.alpha <= 0.01) continue;
+            if (!window.layer) continue;
+            BRTCollectPreviewLayers(window.layer, all);
+        }
+    }
+    NSMutableArray<AVCaptureVideoPreviewLayer *> *visible = [NSMutableArray array];
+    for (AVCaptureVideoPreviewLayer *layer in all) {
+        if (!layer.superlayer) continue;
+        if (BRTLayerIsEffectivelyHidden(layer)) continue;
+        CGSize size = layer.bounds.size;
+        if (size.width < 2.0 || size.height < 2.0) continue;
+        [visible addObject:layer];
+    }
+    [visible sortUsingComparator:^NSComparisonResult(AVCaptureVideoPreviewLayer *a, AVCaptureVideoPreviewLayer *b) {
+        CGFloat areaA = a.bounds.size.width * a.bounds.size.height;
+        CGFloat areaB = b.bounds.size.width * b.bounds.size.height;
+        if (areaA > areaB) return NSOrderedAscending;
+        if (areaA < areaB) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    return visible;
+}
+
+// カメラ位置ごとのプレビュー重ね表示・フォールバック表示の状態
+@interface BRTSlotOverlay : NSObject
+@property (nonatomic, assign) AVCaptureDevicePosition position;
+@property (nonatomic, strong) CALayer *imageLayer;
+@property (nonatomic, strong) AVQueuePlayer *player;
+@property (nonatomic, strong) id looper;
+@property (nonatomic, strong) AVPlayerLayer *playerLayer;
+@property (nonatomic, strong) UIView *fallbackContainer;
+@property (nonatomic, strong) UIImageView *fallbackImageView;
+@property (nonatomic, strong) UILabel *fallbackLabel;
+@end
+
+@implementation BRTSlotOverlay
+@end
 
 @interface BRTCameraUI : NSObject <PHPickerViewControllerDelegate>
 + (instancetype)shared;
 - (void)start;
-- (void)resetPreviewOverlayForNewMaterial;
+- (void)resetPreviewOverlayForPosition:(AVCaptureDevicePosition)position;
 @end
 
 @implementation BRTCameraUI {
     NSTimer *_timer;
-    UIButton *_galleryButton;
-    UIWindow *_buttonWindow;
-    CALayer *_previewImageLayer;
-    AVQueuePlayer *_previewPlayer;
-    id _previewLooper;
-    AVPlayerLayer *_previewPlayerLayer;
-    UIImageView *_fallbackThumbView;
+    UIButton *_backButton;   // アウトカメラ用
+    UIButton *_frontButton;  // インカメラ用
+    NSMutableDictionary<NSNumber *, BRTSlotOverlay *> *_slotOverlays;
     CFTimeInterval _lastCameraUISeen;
     BOOL _pickerPresented;
     BOOL _menuPresented;
     BOOL _sawPreviewLayer;
+    AVCaptureDevicePosition _pendingPickPosition;
 }
 
 + (instancetype)shared {
@@ -1141,25 +1267,38 @@ static AVCaptureVideoPreviewLayer *BRTFindLargestPreviewLayer(UIWindow *window) 
     UIWindow *window = BRTActiveWindow();
     if (!window) return;
 
-    AVCaptureVideoPreviewLayer *preview = BRTFindLargestPreviewLayer(window);
-    if (preview) _sawPreviewLayer = YES;
+    NSArray<AVCaptureVideoPreviewLayer *> *previewLayers = BRTVisiblePreviewLayers();
+    AVCaptureVideoPreviewLayer *largestPreview = previewLayers.firstObject;
+    if (largestPreview) _sawPreviewLayer = YES;
+
+    AVCaptureDevicePosition mainPosition = AVCaptureDevicePositionBack;
+    if (largestPreview) {
+        AVCaptureDevicePosition detected = BRTPositionForPreviewLayer(largestPreview);
+        if (detected != AVCaptureDevicePositionUnspecified) mainPosition = detected;
+    }
+    atomic_store_explicit(&gBRTMainPreviewPosition, (int)mainPosition, memory_order_relaxed);
 
     CFTimeInterval now = CACurrentMediaTime();
     BOOL framesFlowing = (now - BRTLastCameraActivity()) < 2.0;
-    BOOL cameraVisible = (preview != nil) || (!_sawPreviewLayer && (BRTCaptureSessionRunning() || framesFlowing));
-    BRTMediaOverride *material = [BRTMediaOverride shared];
+    BOOL cameraVisible = (previewLayers.count > 0) || (!_sawPreviewLayer && (BRTCaptureSessionRunning() || framesFlowing));
     BOOL modalUp = _pickerPresented || _menuPresented;
 
     if (cameraVisible) {
         _lastCameraUISeen = now;
-        [self installButtonWithPreview:preview window:window modalUp:modalUp];
-        if ([material isActive]) [self syncOverlayWithPreview:preview window:window modalUp:modalUp];
-        else [self removeOverlays];
+        [self installButtonsWithPreview:largestPreview window:window modalUp:modalUp];
+        [self syncOverlaysWithPreviewLayers:previewLayers window:window modalUp:modalUp];
     } else {
-        [self removeButton];
-        [self removeOverlays];
+        [self removeButtons];
+        [self removeAllOverlays];
         if (_lastCameraUISeen > 0 && (now - _lastCameraUISeen) > 3.5) {
-            if ([material isActive] && !_pickerPresented) [material deactivate];
+            if (!_pickerPresented) {
+                BRTMediaOverride *back = [BRTMediaOverride backOverride];
+                BRTMediaOverride *front = [BRTMediaOverride frontOverride];
+                if ([back isActive] || [front isActive]) {
+                    [back deactivate];
+                    [front deactivate];
+                }
+            }
             _lastCameraUISeen = 0;
             _sawPreviewLayer = NO;
         }
@@ -1167,144 +1306,236 @@ static AVCaptureVideoPreviewLayer *BRTFindLargestPreviewLayer(UIWindow *window) 
 }
 
 - (void)teardownAllUI {
-    [self removeButton];
-    [self removeOverlays];
+    [self removeButtons];
+    [self removeAllOverlays];
 }
 
-- (void)removeButton {
-    [_galleryButton removeFromSuperview];
-    _buttonWindow = nil;
+- (void)removeButtons {
+    [_backButton removeFromSuperview];
+    [_frontButton removeFromSuperview];
 }
 
-- (void)installButtonWithPreview:(AVCaptureVideoPreviewLayer *)preview window:(UIWindow *)window modalUp:(BOOL)modalUp {
-    if (!_galleryButton) {
-        UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-        button.accessibilityIdentifier = @"BRTGalleryButton";
-        button.accessibilityLabel = @"写真アプリから素材を選ぶ";
-        button.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
-        UIImageSymbolConfiguration *configuration = [UIImageSymbolConfiguration configurationWithPointSize:19 weight:UIImageSymbolWeightSemibold];
-        [button setImage:[UIImage systemImageNamed:@"photo.on.rectangle.angled" withConfiguration:configuration] forState:UIControlStateNormal];
-        button.layer.cornerRadius = 21.0;
-        button.layer.borderWidth = 1.0;
-        button.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.35].CGColor;
-        [button addTarget:self action:@selector(brt_galleryTapped) forControlEvents:UIControlEventTouchUpInside];
-        UILongPressGestureRecognizer *press = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(brt_galleryLongPressed:)];
-        [button addGestureRecognizer:press];
-        _galleryButton = button;
+- (UIButton *)brt_makeButtonWithSymbol:(NSString *)symbolName
+                        fallbackSymbol:(NSString *)fallbackSymbol
+                                 label:(NSString *)label
+                                action:(SEL)action
+                       accessibilityID:(NSString *)accessibilityID {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    button.accessibilityIdentifier = accessibilityID;
+    button.accessibilityLabel = label;
+    button.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
+    UIImageSymbolConfiguration *configuration = [UIImageSymbolConfiguration configurationWithPointSize:19 weight:UIImageSymbolWeightSemibold];
+    UIImage *image = [UIImage systemImageNamed:symbolName withConfiguration:configuration];
+    if (!image) image = [UIImage systemImageNamed:fallbackSymbol withConfiguration:configuration];
+    [button setImage:image forState:UIControlStateNormal];
+    button.layer.cornerRadius = 21.0;
+    button.layer.borderWidth = 1.0;
+    button.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.35].CGColor;
+    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    UILongPressGestureRecognizer *press = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(brt_buttonLongPressed:)];
+    [button addGestureRecognizer:press];
+    return button;
+}
+
+- (void)installButtonsWithPreview:(AVCaptureVideoPreviewLayer *)preview window:(UIWindow *)window modalUp:(BOOL)modalUp {
+    if (!_backButton) {
+        _backButton = [self brt_makeButtonWithSymbol:@"photo.on.rectangle.angled"
+                                       fallbackSymbol:@"photo"
+                                                label:@"アウトカメラに写真アプリから素材を入れる"
+                                               action:@selector(brt_backTapped)
+                                      accessibilityID:@"BRTGalleryButton"];
     }
-    if (_galleryButton.superview != window) [window addSubview:_galleryButton];
-    if (!modalUp && window.subviews.lastObject != _galleryButton) [window bringSubviewToFront:_galleryButton];
+    if (!_frontButton) {
+        _frontButton = [self brt_makeButtonWithSymbol:@"person.crop.square.badge.camera"
+                                        fallbackSymbol:@"person.crop.square"
+                                                 label:@"インカメラに写真アプリから素材を入れる"
+                                                action:@selector(brt_frontTapped)
+                                       accessibilityID:@"BRTFrontGalleryButton"];
+    }
+    if (_backButton.superview != window) [window addSubview:_backButton];
+    if (_frontButton.superview != window) [window addSubview:_frontButton];
+    if (!modalUp) {
+        [window bringSubviewToFront:_backButton];
+        [window bringSubviewToFront:_frontButton];
+    }
 
     CGRect area = window.bounds;
-    if (preview && preview.superlayer) area = [preview convertRect:preview.bounds toLayer:window.layer];
-    CGFloat maxX = fmin(CGRectGetMaxX(area), window.bounds.size.width);
+    if (preview && preview.superlayer && BRTLayerBelongsToLayer(preview, window.layer)) {
+        CGRect converted = [preview convertRect:preview.bounds toLayer:window.layer];
+        if (converted.size.width > 1.0 && converted.size.height > 1.0) area = converted;
+    }
+    CGFloat maxX = fmin(CGRectGetMaxX(area), CGRectGetMaxX(window.bounds));
     CGFloat minY = fmax(CGRectGetMinY(area), window.safeAreaInsets.top);
-    CGRect frame = CGRectMake(maxX - 42.0 - 12.0, minY + 10.0, 42.0, 42.0);
-    if (!CGRectEqualToRect(_galleryButton.frame, frame)) _galleryButton.frame = frame;
+    CGFloat size = 42.0;
+    CGFloat margin = 12.0;
+    CGFloat gap = 8.0;
+    CGRect backFrame = CGRectMake(maxX - size - margin, minY + 10.0, size, size);
+    CGRect frontFrame = CGRectMake(CGRectGetMinX(backFrame), CGRectGetMaxY(backFrame) + gap, size, size);
+    if (!CGRectEqualToRect(_backButton.frame, backFrame)) _backButton.frame = backFrame;
+    if (!CGRectEqualToRect(_frontButton.frame, frontFrame)) _frontButton.frame = frontFrame;
 
-    BOOL active = [[BRTMediaOverride shared] isActive];
-    _galleryButton.tintColor = active ? [UIColor colorWithRed:1.0 green:0.83 blue:0.0 alpha:1.0] : [UIColor whiteColor];
+    BOOL backActive = [[BRTMediaOverride backOverride] isActive];
+    BOOL frontActive = [[BRTMediaOverride frontOverride] isActive];
+    UIColor *activeColor = [UIColor colorWithRed:1.0 green:0.83 blue:0.0 alpha:1.0];
+    _backButton.tintColor = backActive ? activeColor : [UIColor whiteColor];
+    _frontButton.tintColor = frontActive ? activeColor : [UIColor whiteColor];
+    _backButton.accessibilityValue = backActive ? @"素材あり" : @"素材なし";
+    _frontButton.accessibilityValue = frontActive ? @"素材あり" : @"素材なし";
 }
 
-- (void)syncOverlayWithPreview:(AVCaptureVideoPreviewLayer *)preview window:(UIWindow *)window modalUp:(BOOL)modalUp {
-    BRTMediaOverride *material = [BRTMediaOverride shared];
-    if (![material isActive]) { [self removeOverlays]; return; }
-    if (preview) {
-        [self attachOverlayToPreview:preview];
-    } else {
-        [self detachPreviewLayers];
-        [self showFallbackThumbnailInWindow:window modalUp:modalUp];
+- (BRTSlotOverlay *)overlayForPosition:(AVCaptureDevicePosition)position {
+    if (!_slotOverlays) _slotOverlays = [NSMutableDictionary dictionary];
+    NSNumber *key = @(position);
+    BRTSlotOverlay *overlay = _slotOverlays[key];
+    if (!overlay) {
+        overlay = [[BRTSlotOverlay alloc] init];
+        overlay.position = position;
+        _slotOverlays[key] = overlay;
+    }
+    return overlay;
+}
+
+- (void)syncOverlaysWithPreviewLayers:(NSArray<AVCaptureVideoPreviewLayer *> *)previewLayers window:(UIWindow *)window modalUp:(BOOL)modalUp {
+    NSArray<NSNumber *> *positions = @[@(AVCaptureDevicePositionBack), @(AVCaptureDevicePositionFront)];
+    for (NSNumber *key in positions) {
+        AVCaptureDevicePosition position = (AVCaptureDevicePosition)key.integerValue;
+        BRTMediaOverride *material = [BRTMediaOverride overrideForPosition:position];
+        BRTSlotOverlay *overlay = [self overlayForPosition:position];
+        if (![material isActive]) {
+            [self detachOverlay:overlay];
+            overlay.fallbackContainer.hidden = YES;
+            continue;
+        }
+        AVCaptureVideoPreviewLayer *target = nil;
+        for (AVCaptureVideoPreviewLayer *layer in previewLayers) {
+            if (BRTPositionForPreviewLayer(layer) == position) { target = layer; break; }
+        }
+        if (target) {
+            [self attachOverlay:overlay toPreviewLayer:target material:material];
+            overlay.fallbackContainer.hidden = YES;
+        } else {
+            [self detachOverlay:overlay];
+            [self showFallbackForOverlay:overlay material:material window:window modalUp:modalUp];
+        }
     }
 }
 
-- (void)attachOverlayToPreview:(AVCaptureVideoPreviewLayer *)preview {
-    BRTMediaOverride *material = [BRTMediaOverride shared];
+- (void)attachOverlay:(BRTSlotOverlay *)overlay toPreviewLayer:(AVCaptureVideoPreviewLayer *)preview material:(BRTMediaOverride *)material {
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     if ([material isVideo]) {
-        if (_previewImageLayer.superlayer) [_previewImageLayer removeFromSuperlayer];
-        if (!_previewPlayer) {
-            NSURL *url = material.videoFileURL;
-            if (!url) { [CATransaction commit]; return; }
+        if (overlay.imageLayer.superlayer) [overlay.imageLayer removeFromSuperlayer];
+        NSURL *url = material.videoFileURL;
+        if (!url) { [CATransaction commit]; return; }
+        if (!overlay.player) {
             AVQueuePlayer *player = [AVQueuePlayer queuePlayerWithItems:@[]];
             player.muted = YES;
             AVPlayerItem *item = [AVPlayerItem playerItemWithURL:url];
-            _previewLooper = [AVPlayerLooper playerLooperWithPlayer:player templateItem:item];
-            _previewPlayer = player;
-            _previewPlayerLayer = [AVPlayerLayer playerLayerWithPlayer:player];
-            _previewPlayerLayer.videoGravity = AVLayerVideoGravityResizeAspectFill;
-            _previewPlayerLayer.masksToBounds = YES;
-            _previewPlayerLayer.zPosition = 500.0;
+            overlay.looper = [AVPlayerLooper playerLooperWithPlayer:player templateItem:item];
+            overlay.player = player;
+            AVPlayerLayer *playerLayer = [AVPlayerLayer playerLayerWithPlayer:player];
+            playerLayer.videoGravity = AVLayerVideoGravityResizeAspectFill;
+            playerLayer.masksToBounds = YES;
+            playerLayer.zPosition = 500.0;
+            overlay.playerLayer = playerLayer;
         }
-        if (_previewPlayerLayer.superlayer != preview) [preview addSublayer:_previewPlayerLayer];
-        _previewPlayerLayer.frame = preview.bounds;
-        if (_previewPlayer.timeControlStatus != AVPlayerTimeControlStatusPlaying) [_previewPlayer play];
+        if (overlay.playerLayer.superlayer != preview) [preview addSublayer:overlay.playerLayer];
+        overlay.playerLayer.frame = preview.bounds;
+        overlay.playerLayer.cornerRadius = preview.cornerRadius;
+        if (overlay.player.timeControlStatus != AVPlayerTimeControlStatusPlaying) [overlay.player play];
     } else {
-        if (_previewPlayerLayer.superlayer) [_previewPlayerLayer removeFromSuperlayer];
+        if (overlay.playerLayer.superlayer) [overlay.playerLayer removeFromSuperlayer];
         CGImageRef imageRef = material.stillImage.CGImage;
         if (!imageRef) { [CATransaction commit]; return; }
-        if (!_previewImageLayer) {
-            _previewImageLayer = [CALayer layer];
-            _previewImageLayer.masksToBounds = YES;
-            _previewImageLayer.contentsGravity = kCAGravityResizeAspectFill;
-            _previewImageLayer.zPosition = 500.0;
+        if (!overlay.imageLayer) {
+            CALayer *imageLayer = [CALayer layer];
+            imageLayer.masksToBounds = YES;
+            imageLayer.contentsGravity = kCAGravityResizeAspectFill;
+            imageLayer.zPosition = 500.0;
+            overlay.imageLayer = imageLayer;
         }
-        _previewImageLayer.contents = (__bridge id)imageRef;
-        _previewImageLayer.contentsScale = UIScreen.mainScreen.scale;
-        if (_previewImageLayer.superlayer != preview) [preview addSublayer:_previewImageLayer];
-        _previewImageLayer.frame = preview.bounds;
+        overlay.imageLayer.contents = (__bridge id)imageRef;
+        overlay.imageLayer.contentsScale = UIScreen.mainScreen.scale;
+        if (overlay.imageLayer.superlayer != preview) [preview addSublayer:overlay.imageLayer];
+        overlay.imageLayer.frame = preview.bounds;
+        overlay.imageLayer.cornerRadius = preview.cornerRadius;
     }
-    if (_fallbackThumbView) _fallbackThumbView.hidden = YES;
     [CATransaction commit];
 }
 
-- (void)detachPreviewLayers {
-    if (_previewImageLayer.superlayer) [_previewImageLayer removeFromSuperlayer];
-    _previewImageLayer = nil;
-    [_previewPlayer pause];
-    _previewPlayer = nil;
-    _previewLooper = nil;
-    if (_previewPlayerLayer.superlayer) [_previewPlayerLayer removeFromSuperlayer];
-    _previewPlayerLayer = nil;
+- (void)detachOverlay:(BRTSlotOverlay *)overlay {
+    if (overlay.imageLayer.superlayer) [overlay.imageLayer removeFromSuperlayer];
+    overlay.imageLayer = nil;
+    [overlay.player pause];
+    overlay.player = nil;
+    overlay.looper = nil;
+    if (overlay.playerLayer.superlayer) [overlay.playerLayer removeFromSuperlayer];
+    overlay.playerLayer = nil;
 }
 
-- (void)showFallbackThumbnailInWindow:(UIWindow *)window modalUp:(BOOL)modalUp {
-    BRTMediaOverride *material = [BRTMediaOverride shared];
+- (void)removeAllOverlays {
+    for (BRTSlotOverlay *overlay in _slotOverlays.allValues) {
+        [self detachOverlay:overlay];
+        overlay.fallbackContainer.hidden = YES;
+    }
+}
+
+// プレビューレイヤーが見つからないときは、左上に選択中素材のサムネイルを出す
+- (void)showFallbackForOverlay:(BRTSlotOverlay *)overlay material:(BRTMediaOverride *)material window:(UIWindow *)window modalUp:(BOOL)modalUp {
     if (![material isActive]) return;
-    if (!_fallbackThumbView) {
+    if (!overlay.fallbackContainer) {
+        UIView *container = [[UIView alloc] initWithFrame:CGRectZero];
+        container.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.85];
+        container.layer.cornerRadius = 12.0;
+        container.layer.borderWidth = 1.5;
+        container.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.5].CGColor;
+        container.clipsToBounds = YES;
+        container.userInteractionEnabled = NO;
+        container.accessibilityIdentifier = (overlay.position == AVCaptureDevicePositionFront) ? @"BRTFrontFallbackPreview" : @"BRTFallbackPreview";
         UIImageView *imageView = [[UIImageView alloc] initWithFrame:CGRectZero];
         imageView.contentMode = UIViewContentModeScaleAspectFill;
         imageView.clipsToBounds = YES;
-        imageView.layer.cornerRadius = 12.0;
-        imageView.layer.borderWidth = 1.5;
-        imageView.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.5].CGColor;
-        imageView.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.8];
         imageView.userInteractionEnabled = NO;
-        imageView.accessibilityIdentifier = @"BRTFallbackPreview";
-        _fallbackThumbView = imageView;
+        [container addSubview:imageView];
+        UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
+        label.font = [UIFont systemFontOfSize:10.0 weight:UIFontWeightBold];
+        label.textAlignment = NSTextAlignmentCenter;
+        label.textColor = [UIColor whiteColor];
+        label.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
+        label.text = (overlay.position == AVCaptureDevicePositionFront) ? @"インカメラ" : @"アウトカメラ";
+        [container addSubview:label];
+        overlay.fallbackContainer = container;
+        overlay.fallbackImageView = imageView;
+        overlay.fallbackLabel = label;
     }
-    _fallbackThumbView.image = material.stillImage;
-    if (_fallbackThumbView.superview != window) [window addSubview:_fallbackThumbView];
-    _fallbackThumbView.frame = CGRectMake(12.0, window.safeAreaInsets.top + 10.0, 84.0, 112.0);
-    if (!modalUp) [window bringSubviewToFront:_fallbackThumbView];
-    _fallbackThumbView.hidden = NO;
+    overlay.fallbackImageView.image = material.stillImage;
+    if (overlay.fallbackContainer.superview != window) [window addSubview:overlay.fallbackContainer];
+    CGFloat top = window.safeAreaInsets.top + 10.0;
+    CGFloat itemWidth = 84.0, itemHeight = 112.0, spacing = 8.0;
+    CGFloat y = top + ((overlay.position == AVCaptureDevicePositionFront) ? (itemHeight + spacing) : 0.0);
+    overlay.fallbackContainer.frame = CGRectMake(12.0, y, itemWidth, itemHeight);
+    overlay.fallbackImageView.frame = overlay.fallbackContainer.bounds;
+    CGFloat labelHeight = 16.0;
+    overlay.fallbackLabel.frame = CGRectMake(0.0, itemHeight - labelHeight, itemWidth, labelHeight);
+    overlay.fallbackContainer.hidden = NO;
+    if (!modalUp) [window bringSubviewToFront:overlay.fallbackContainer];
 }
 
-- (void)removeOverlays {
-    [self detachPreviewLayers];
-    _fallbackThumbView.hidden = YES;
-}
-
-- (void)resetPreviewOverlayForNewMaterial {
+- (void)resetPreviewOverlayForPosition:(AVCaptureDevicePosition)position {
     dispatch_async(dispatch_get_main_queue(), ^{
-        [self removeOverlays];
+        BRTSlotOverlay *overlay = [self overlayForPosition:position];
+        [self detachOverlay:overlay];
+        overlay.fallbackContainer.hidden = YES;
         _lastCameraUISeen = CACurrentMediaTime();
     });
 }
 
 // ---- ボタン操作 ------------------------------------------------------------
 
-- (void)brt_galleryTapped {
+- (void)brt_backTapped { [self presentPickerForPosition:AVCaptureDevicePositionBack]; }
+- (void)brt_frontTapped { [self presentPickerForPosition:AVCaptureDevicePositionFront]; }
+
+- (void)presentPickerForPosition:(AVCaptureDevicePosition)position {
     if (_pickerPresented || _menuPresented) return;
     UIViewController *top = BRTTopViewController();
     if (!top) return;
@@ -1316,24 +1547,43 @@ static AVCaptureVideoPreviewLayer *BRTFindLargestPreviewLayer(UIWindow *window) 
     }
     PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:configuration];
     picker.delegate = self;
+    _pendingPickPosition = position;
     _pickerPresented = YES;
     [top presentViewController:picker animated:YES completion:nil];
+    BRTLog("picker presented for %{public}@ camera", BRTPositionName(position));
 }
 
-- (void)brt_galleryLongPressed:(UILongPressGestureRecognizer *)recognizer {
+- (void)brt_buttonLongPressed:(UILongPressGestureRecognizer *)recognizer {
     if (recognizer.state != UIGestureRecognizerStateBegan || _menuPresented || _pickerPresented) return;
     UIViewController *top = BRTTopViewController();
     if (!top) return;
     __weak typeof(self) weakSelf = self;
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"BeRealGU" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-    if ([[BRTMediaOverride shared] isActive]) {
-        [sheet addAction:[UIAlertAction actionWithTitle:@"選択した素材を解除" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+
+    NSArray<NSNumber *> *positions = @[@(AVCaptureDevicePositionBack), @(AVCaptureDevicePositionFront)];
+    for (NSNumber *key in positions) {
+        AVCaptureDevicePosition position = (AVCaptureDevicePosition)key.integerValue;
+        BRTMediaOverride *material = [BRTMediaOverride overrideForPosition:position];
+        if (![material isActive]) continue;
+        NSString *title = (position == AVCaptureDevicePositionFront) ? @"インカメラの素材を解除" : @"アウトカメラの素材を解除";
+        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (strongSelf) strongSelf->_menuPresented = NO;
-            [[BRTMediaOverride shared] deactivate];
-            [[BRTCameraUI shared] resetPreviewOverlayForNewMaterial];
+            [material deactivate];
+            [[BRTCameraUI shared] resetPreviewOverlayForPosition:position];
         }]];
     }
+    if ([[BRTMediaOverride backOverride] isActive] && [[BRTMediaOverride frontOverride] isActive]) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"両方の素材を解除" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf) strongSelf->_menuPresented = NO;
+            [[BRTMediaOverride backOverride] deactivate];
+            [[BRTMediaOverride frontOverride] deactivate];
+            [[BRTCameraUI shared] resetPreviewOverlayForPosition:AVCaptureDevicePositionBack];
+            [[BRTCameraUI shared] resetPreviewOverlayForPosition:AVCaptureDevicePositionFront];
+        }]];
+    }
+
     NSString *unblurTitle = [NSString stringWithFormat:@"ブラー解除（未投稿でも見る）: %@", BRTUnblurEnabled ? @"ON" : @"OFF"];
     [sheet addAction:[UIAlertAction actionWithTitle:unblurTitle style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -1348,14 +1598,20 @@ static AVCaptureVideoPreviewLayer *BRTFindLargestPreviewLayer(UIWindow *window) 
         if (strongSelf) strongSelf->_menuPresented = NO;
         BRTGalleryEnabled = !BRTGalleryEnabled;
         BRTSetBoolSetting(kBRTSettingGallery, BRTGalleryEnabled);
-        if (!BRTGalleryEnabled) [[BRTMediaOverride shared] deactivate];
+        if (!BRTGalleryEnabled) {
+            [[BRTMediaOverride backOverride] deactivate];
+            [[BRTMediaOverride frontOverride] deactivate];
+            [[BRTCameraUI shared] resetPreviewOverlayForPosition:AVCaptureDevicePositionBack];
+            [[BRTCameraUI shared] resetPreviewOverlayForPosition:AVCaptureDevicePositionFront];
+        }
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"閉じる" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (strongSelf) strongSelf->_menuPresented = NO;
     }]];
-    sheet.popoverPresentationController.sourceView = _galleryButton;
-    sheet.popoverPresentationController.sourceRect = _galleryButton.bounds;
+    UIView *sourceView = recognizer.view ?: _backButton;
+    sheet.popoverPresentationController.sourceView = sourceView;
+    sheet.popoverPresentationController.sourceRect = sourceView.bounds;
     _menuPresented = YES;
     [top presentViewController:sheet animated:YES completion:nil];
 }
@@ -1363,6 +1619,7 @@ static AVCaptureVideoPreviewLayer *BRTFindLargestPreviewLayer(UIWindow *window) 
 // ---- PHPickerViewControllerDelegate ---------------------------------------
 
 - (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
+    AVCaptureDevicePosition position = _pendingPickPosition;
     __weak typeof(self) weakSelf = self;
     [picker dismissViewControllerAnimated:YES completion:^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -1371,6 +1628,7 @@ static AVCaptureVideoPreviewLayer *BRTFindLargestPreviewLayer(UIWindow *window) 
     if (results.count == 0) return;
     NSItemProvider *provider = results.firstObject.itemProvider;
     if (!provider) return;
+    BRTMediaOverride *material = [BRTMediaOverride overrideForPosition:position];
 
     if ([provider hasItemConformingToTypeIdentifier:UTTypeMovie.identifier]) {
         [provider loadFileRepresentationForTypeIdentifier:UTTypeMovie.identifier completionHandler:^(NSURL *url, NSError *error) {
@@ -1392,8 +1650,8 @@ static AVCaptureVideoPreviewLayer *BRTFindLargestPreviewLayer(UIWindow *window) 
                 NSURL *destinationURL = [NSURL fileURLWithPath:destinationPath];
                 UIImage *poster = BRTPosterImageForVideoURL(destinationURL);
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    [[BRTMediaOverride shared] activateWithVideoURL:destinationURL posterImage:poster];
-                    [[BRTCameraUI shared] resetPreviewOverlayForNewMaterial];
+                    [material activateWithVideoURL:destinationURL posterImage:poster];
+                    [[BRTCameraUI shared] resetPreviewOverlayForPosition:position];
                 });
             });
         }];
@@ -1405,8 +1663,8 @@ static AVCaptureVideoPreviewLayer *BRTFindLargestPreviewLayer(UIWindow *window) 
                 return;
             }
             dispatch_async(dispatch_get_main_queue(), ^{
-                [[BRTMediaOverride shared] activateWithImage:image];
-                [[BRTCameraUI shared] resetPreviewOverlayForNewMaterial];
+                [material activateWithImage:image];
+                [[BRTCameraUI shared] resetPreviewOverlayForPosition:position];
             });
         }];
     }
